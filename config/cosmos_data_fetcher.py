@@ -42,7 +42,9 @@ COSMOS_DB_URI = (
 # ---------------------------------------------------------------------------
 
 FLIGHT_COLLECTION = "flight_data"
-SEATS_COLLECTION = "available_seats"
+COLLECTION = "seat_data"
+
+
 
 # ---------------------------------------------------------------------------
 # Internal DB Helpers (shared across all modules)
@@ -98,6 +100,7 @@ def extract_flights(payload: dict | list) -> list[dict]:
             item = journey.copy()
             item["_trip_origin"] = trip.get("origin")
             item["_trip_destination"] = trip.get("destination")
+            item["flight_number"] = trip.get("flight_number") 
             item["flight_uid"] = (
                 journey.get("journeyKey")
                 or journey.get("segKey")
@@ -107,39 +110,15 @@ def extract_flights(payload: dict | list) -> list[dict]:
 
     return flights
 
-
-def collect_seatmaps(payload: dict | list) -> list[dict]:
-    """Collect all seatMap entries from a raw Cosmos seat payload."""
-    seat_maps = []
-    if isinstance(payload, dict):
-        seat_maps.extend(payload.get("data", {}).get("seatMaps", []))
-        seat_maps.extend(payload.get("seatMaps", []))
-    elif isinstance(payload, list):
-        for item in payload:
-            if not isinstance(item, dict):
-                continue
-            seat_maps.extend(item.get("data", {}).get("seatMaps", []))
-            seat_maps.extend(item.get("seatMaps", []))
-    return seat_maps
-
-
-def recompute_seatmap_availability(seat_map: dict) -> dict:
-    """Return a copy of seat_map with availableUnits synced to actual assignable seat units."""
-    updated = deepcopy(seat_map)
-    total = 0
-    for deck in updated.get("decks", {}).values():
-        for compartment in deck.get("compartments", {}).values():
-            units = compartment.get("units", [])
-            valid = [
-                unit for unit in units
-                if isinstance(unit, dict)
-                and str(unit.get("designator") or "").strip()
-                and bool(unit.get("assignable"))
-            ]
-            compartment["availableUnits"] = len(valid)
-            total += len(valid)
-    updated["availableUnits"] = total
-    return updated
+def load_data():
+    client, collection = get_collection(COLLECTION)
+    try:
+        document = collection.find_one({})
+        if not document:
+            raise Exception("No data found in Cosmos DB")
+        return document
+    finally:
+        client.close()
 
 
 # ---------------------------------------------------------------------------
@@ -162,44 +141,7 @@ def load_flights() -> list[dict]:
         client.close()
 
 
-def load_seatmaps() -> tuple[dict[str, dict], dict[str, dict]]:
-    """
-    Load seat-map data from Cosmos DB available_seats collection.
-    Returns (by_seg, by_route) lookup dicts.
-    """
-    client, collection = get_collection(SEATS_COLLECTION)
-    try:
-        doc = collection.find_one(
-            {},
-            {"_id": 0, "content.extracted_data": 1, "data.seatMaps": 1, "seatMaps": 1},
-        )
-        if not doc:
-            raise Exception("No seat data found in Cosmos DB")
-
-        extracted = doc.get("content", {}).get("extracted_data")
-        payload = extracted if extracted is not None else doc
-        seat_map_entries = collect_seatmaps(payload)
-
-        by_seg: dict[str, dict] = {}
-        by_route: dict[str, dict] = {}
-
-        for entry in seat_map_entries:
-            sm = entry.get("seatMap", {})
-            seg_key = entry.get("segKey")
-
-            if seg_key:
-                by_seg[normalize_key(seg_key)] = sm
-
-            route_key = f"{sm.get('departureStation', '')}->{sm.get('arrivalStation', '')}".upper()
-            by_route.setdefault(route_key, sm)
-
-        return by_seg, by_route
-    except Exception as exc:
-        raise Exception(f"Cosmos DB seat fetch failed: {exc}")
-    finally:
-        client.close()
-
-
+#
 # ---------------------------------------------------------------------------
 # API Settings
 # ---------------------------------------------------------------------------
